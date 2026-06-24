@@ -19,12 +19,15 @@ public:
     void loadScript(const QString &pyPath);
     void setVenv(const QString &venvPath);
     void setImageFolder(const QString &folder);
+    void setVideoPath(const QString &path);
     void setThreshold(float val);
     void setLine(int y);
+    void setUseGpu(bool use);
 
     // 播放控制
-    void start();    // 启动 QProcess，开始消费 stdout
+    void start(const QString &sourcePath, bool isVideo);
     void stop();     // kill QProcess，清空全部帧数据
+    void clearFrames();  // 仅清空帧数据，不影响进程和配置
 
     // 状态查询
     bool isRunning() const;
@@ -41,7 +44,7 @@ signals:
     void frameReady(const FrameData &frame);
     void logMessage(const QString &msg);
     void processError(const QString &msg);
-    void processExited();
+    void processExited(int exitCode);
 
 private slots:
     void onReadyRead();
@@ -53,8 +56,10 @@ private:
     QString m_pyPath;
     QString m_venvPath;       // 虚拟环境目录路径
     QString m_imageFolder;
+    QString m_videoPath;
     float m_threshold = 0.5f;
-    int m_line = 300;
+    int m_line = 50;
+    bool m_useGpu = false;
 
     std::vector<FrameData> m_frames;
     int m_currentFrame = 0;

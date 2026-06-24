@@ -42,6 +42,39 @@ void StatsPanel::setupUi()
     m_byClassLabel->setWordWrap(true);
     layout->addWidget(m_byClassLabel);
 
+    layout->addSpacing(8);
+
+    // 检测参数信息
+    auto *paramLbl = new QLabel(QStringLiteral("检测参数:"));
+    paramLbl->setFont(labelFont);
+    layout->addWidget(paramLbl);
+
+    m_confLabel = new QLabel();
+    m_confLabel->setFont(QFont(QStringLiteral("Arial"), 9));
+    layout->addWidget(m_confLabel);
+
+    m_lineLabel = new QLabel();
+    m_lineLabel->setFont(QFont(QStringLiteral("Arial"), 9));
+    layout->addWidget(m_lineLabel);
+
+    layout->addSpacing(8);
+
+    // 当前目标列表
+    auto *targetLbl = new QLabel(QStringLiteral("当前目标:"));
+    targetLbl->setFont(labelFont);
+    layout->addWidget(targetLbl);
+
+    m_vehicleList = new QListWidget();
+    m_vehicleList->setFont(QFont(QStringLiteral("Arial"), 8));
+    m_vehicleList->setMaximumHeight(260);
+    m_vehicleList->setAlternatingRowColors(true);
+    layout->addWidget(m_vehicleList);
+
+    connect(m_vehicleList, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
+        int trackId = item->data(Qt::UserRole).toInt();
+        emit vehicleSelected(trackId);
+    });
+
     layout->addStretch();
 
     auto *outerLayout = new QVBoxLayout(this);
@@ -62,10 +95,32 @@ void StatsPanel::updateStats(const TrafficStats &stats)
     m_byClassLabel->setText(classLines.join(QStringLiteral("  |  ")));
 }
 
+void StatsPanel::setVehicles(const QVector<VehicleBox> &vehicles)
+{
+    m_vehicleList->clear();
+    for (const auto &v : vehicles) {
+        QString text = QStringLiteral("ID:%1 %2 %3%")
+                       .arg(v.trackId)
+                       .arg(v.className)
+                       .arg(static_cast<int>(v.confidence * 100));
+        auto *item = new QListWidgetItem(text, m_vehicleList);
+        item->setData(Qt::UserRole, v.trackId);
+    }
+}
+
+void StatsPanel::setParams(float confidence, double linePosition)
+{
+    m_confLabel->setText(QStringLiteral("置信度: %1").arg(confidence, 0, 'f', 2));
+    m_lineLabel->setText(QStringLiteral("检测线: %1%").arg(static_cast<int>(linePosition * 100)));
+}
+
 void StatsPanel::clear()
 {
     m_totalLabel->setText(QStringLiteral("0"));
     m_upLabel->setText(QStringLiteral("0"));
     m_downLabel->setText(QStringLiteral("0"));
     m_byClassLabel->setText(QStringLiteral("--"));
+    m_confLabel->setText(QStringLiteral("置信度: --"));
+    m_lineLabel->setText(QStringLiteral("检测线: --"));
+    m_vehicleList->clear();
 }

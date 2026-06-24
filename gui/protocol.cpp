@@ -22,6 +22,9 @@ FrameData Protocol::parseFrameData(const QJsonObject &json)
         data.vehicles.append(parseVehicleBox(v.toObject()));
     }
 
+    // 解析检测线
+    data.linePosition = json["line"].toDouble(0.5);
+
     // 解析 stats
     QJsonObject statsObj = json["stats"].toObject();
     data.stats.total = statsObj["total"].toInt(0);
@@ -53,6 +56,15 @@ VehicleBox Protocol::parseVehicleBox(const QJsonObject &json)
     if (bboxArr.size() == 4) {
         vb.bbox = QRectF(bboxArr[0].toDouble(), bboxArr[1].toDouble(),
                          bboxArr[2].toDouble(), bboxArr[3].toDouble());
+    }
+
+    // trajectory: [[x1,y1], [x2,y2], ...]
+    QJsonArray trajArr = json["trajectory"].toArray();
+    for (const auto &pt : trajArr) {
+        QJsonArray ptArr = pt.toArray();
+        if (ptArr.size() == 2) {
+            vb.trajectory.append(QPointF(ptArr[0].toDouble(), ptArr[1].toDouble()));
+        }
     }
 
     return vb;

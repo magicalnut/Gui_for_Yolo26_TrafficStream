@@ -5,6 +5,7 @@
 #include <QLabel>
 #include <QVBoxLayout>
 #include <QGroupBox>
+#include <QListWidget>
 #include "protocol.h"
 
 class StatsPanel : public QWidget
@@ -14,9 +15,12 @@ public:
     explicit StatsPanel(QWidget *parent = 0);
 
 signals:
+    void vehicleSelected(int trackId);
 
 public slots:
     void updateStats(const TrafficStats &stats);
+    void setVehicles(const QVector<VehicleBox> &vehicles);
+    void setParams(float confidence, double linePosition);
     void clear();
 
 private:
@@ -24,6 +28,9 @@ private:
     QLabel *m_upLabel;
     QLabel *m_downLabel;
     QLabel *m_byClassLabel;
+    QLabel *m_confLabel;
+    QLabel *m_lineLabel;
+    QListWidget *m_vehicleList;
 
     void setupUi();
 };

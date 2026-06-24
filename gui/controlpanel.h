@@ -6,6 +6,7 @@
 #include <QSlider>
 #include <QLabel>
 #include <QComboBox>
+#include <QCheckBox>
 
 class ControlPanel : public QWidget
 {
@@ -18,9 +19,11 @@ public:
     float threshold() const;
     int linePosition() const;
     int fps() const;
+    bool useGpu() const;
 
 signals:
     void folderSelected(const QString &path);
+    void videoSelected(const QString &path);
     void scriptLoaded(const QString &path);
     void venvLoaded(const QString &path);
     void playPauseClicked();
@@ -29,11 +32,16 @@ signals:
     void fpsChanged(int fps);
     void exportCsvClicked();
     void linePositionChanged(int val);
+    void gpuToggled(bool on);
+    void runClicked();
+    void toggleViewClicked();
 
 public slots:
     void setPlaying(bool playing);
     void setCanStop(bool can);
     void setFrameInfo(int current, int total);
+    void setDetectionRunning(bool running);
+    void setRenderingMode(bool rendering);
 
 private:
     QPushButton *m_folderBtn;
@@ -43,8 +51,12 @@ private:
     QLabel *m_thresholdLabel;
     QSlider *m_lineSlider;
     QLabel *m_lineLabel;
+    QPushButton *m_runBtn;
     QPushButton *m_playPauseBtn;
     QPushButton *m_stopBtn;
+    QPushButton *m_toggleViewBtn;
+    QPushButton *m_back10Btn;
+    QPushButton *m_forward10Btn;
     QPushButton *m_backBtn;
     QPushButton *m_forwardBtn;
     QComboBox *m_fpsCombo;
@@ -52,6 +64,7 @@ private:
     QLabel *m_frameInfoLabel;
     QLabel *m_venvStatus;
     QPushButton *m_venvBtn;
+    QCheckBox *m_gpuCheck;
 
     bool m_playing = false;
     QString m_imageFolder;
@@ -59,6 +72,7 @@ private:
 
     void setupUi();
     void updatePlayPauseButton();
+    void updateToggleViewButton();
 };
 
 #endif // CONTROLPANEL_H

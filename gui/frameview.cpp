@@ -12,22 +12,40 @@ FrameView::FrameView(QWidget *parent) : QWidget(parent)
 
 void FrameView::showImage(const QString &imagePath)
 {
-    m_background = QImage(imagePath);
-    if (m_background.isNull()) return;
+    showImage(QImage(imagePath));
+}
+
+void FrameView::showImage(const QImage &image)
+{
+    m_background = image;
     m_overlays.clear();
     update();
 }
 
-void FrameView::showFrame(const QString &imagePath, const QVector<VehicleBox> &vehicles)
+void FrameView::showFrame(const QString &imagePath, const QVector<VehicleBox> &vehicles,
+                           double linePosition)
 {
-    m_background = QImage(imagePath);
+    showFrame(QImage(imagePath), vehicles, linePosition);
+}
+
+void FrameView::showFrame(const QImage &image, const QVector<VehicleBox> &vehicles,
+                           double linePosition)
+{
+    m_background = image;
     m_overlays = vehicles;
+    m_virtualLineY = qBound(0.0, linePosition, 1.0);
     update();
 }
 
 void FrameView::setVirtualLine(double normalizedY)
 {
     m_virtualLineY = qBound(0.0, normalizedY, 1.0);
+    update();
+}
+
+void FrameView::setHighlightTrackId(int trackId)
+{
+    m_highlightTrackId = trackId;
     update();
 }
 
@@ -79,24 +97,50 @@ void FrameView::drawVehicle(QPainter &painter, const VehicleBox &vb)
     int imgW = m_background.isNull() ? width() : m_background.width();
     int imgH = m_background.isNull() ? height() : m_background.height();
 
+    QColor color = colorForClass(vb.className);
+    bool highlight = (vb.trackId == m_highlightTrackId);
+
+    // 绘制轨迹线（要先画，在边界框下层）
+    if (vb.trajectory.size() > 1) {
+        for (int i = 1; i < vb.trajectory.size(); ++i) {
+            double alpha = static_cast<double>(i) / vb.trajectory.size();
+            QColor trailColor(color.red() * alpha, color.green() * alpha,
+                              color.blue() * alpha);
+            QPen trailPen(trailColor, 2);
+            painter.setPen(trailPen);
+            QPointF p0(vb.trajectory[i - 1].x() * imgW,
+                       vb.trajectory[i - 1].y() * imgH);
+            QPointF p1(vb.trajectory[i].x() * imgW,
+                       vb.trajectory[i].y() * imgH);
+            painter.drawLine(p0, p1);
+        }
+    }
+
+    // 绘制边界框
     QRectF box(vb.bbox.x() * imgW, vb.bbox.y() * imgH,
                vb.bbox.width() * imgW, vb.bbox.height() * imgH);
 
-    QColor color = colorForClass(vb.className);
-    QPen pen(color, 2);
+    QPen pen(highlight ? QColor(255, 60, 60) : color, highlight ? 3 : 2);
+    if (highlight) {
+        // 高亮外发光（红色）
+        QPen glow(QColor(255, 0, 0, 120), 5);
+        painter.setPen(glow);
+        painter.setBrush(Qt::NoBrush);
+        painter.drawRect(box);
+    }
     painter.setPen(pen);
     painter.setBrush(Qt::NoBrush);
     painter.drawRect(box);
 
     // 标签：trackID + 车型 + 置信度
-    QFont font(QStringLiteral("Arial"), 10);
+    QFont font(QStringLiteral("Arial"), highlight ? 12 : 10, highlight ? QFont::Bold : QFont::Normal);
     painter.setFont(font);
     QString label = QStringLiteral("ID:%1 %2 %3%")
                     .arg(vb.trackId)
                     .arg(vb.className)
                     .arg(static_cast<int>(vb.confidence * 100));
-    QRectF textRect(box.left(), box.top() - 18, box.width(), 18);
-    painter.fillRect(textRect, color);
+    QRectF textRect(box.left(), box.top() - (highlight ? 20 : 18), box.width(), highlight ? 20 : 18);
+    painter.fillRect(textRect, highlight ? QColor(255, 0, 0) : color);
     pen.setColor(Qt::white);
     painter.setPen(pen);
     painter.drawText(textRect, Qt::AlignCenter, label);
@@ -122,9 +166,8 @@ void FrameView::drawVirtualLine(QPainter &painter)
 
 QColor FrameView::colorForClass(const QString &className)
 {
-    if (className == QStringLiteral("car"))       return QColor(0, 255, 0);      // 绿色
-    if (className == QStringLiteral("bus"))        return QColor(0, 128, 255);    // 蓝色
-    if (className == QStringLiteral("truck"))      return QColor(255, 165, 0);    // 橙色
-    if (className == QStringLiteral("motorcycle")) return QColor(255, 0, 255);    // 紫色
-    return QColor(255, 255, 0);  // 默认黄色
+    if (className == QStringLiteral("car")) return QColor(0, 255, 0);      // 绿色
+    if (className == QStringLiteral("bus")) return QColor(0, 128, 255);    // 蓝色
+    if (className == QStringLiteral("van")) return QColor(255, 255, 0);    // 黄色
+    return QColor(0, 255, 255);  // 默认青色
 }

@@ -7,10 +7,25 @@
 #include <QTextStream>
 #include <QDir>
 #include <QFileInfo>
+#include <QMessageBox>
+#include <QCoreApplication>
+#include <algorithm>
+#include <utility>
+#include <opencv2/opencv.hpp>
+#include <opencv2/videoio.hpp>
+#include <opencv2/imgproc.hpp>
+
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
 {
     m_pythonManager = new PythonManager(this);
+
+    // 清理上次异常退出残留的帧缓存目录
+    QDir tmpDir(QDir::tempPath());
+    for (const auto &name : tmpDir.entryList({QStringLiteral("sj_frames_*")}, QDir::Dirs)) {
+        QDir(tmpDir.absoluteFilePath(name)).removeRecursively();
+    }
+
     setupUi();
     setupConnections();
 }
@@ -21,6 +36,7 @@ MainWindow::~MainWindow()
         m_playTimer->stop();
     }
     m_pythonManager->stop();
+    closeVideo();
 }
 
 void MainWindow::setupUi()
@@ -64,11 +80,59 @@ void MainWindow::setupConnections()
 {
     // ControlPanel → MainWindow
     connect(m_controlPanel, &ControlPanel::folderSelected, this, [this](const QString &path) {
+        // 更换文件夹时清空旧的检测数据
+        if (m_detectionMode || m_pythonManager->frameCount() > 0) {
+            m_playTimer->stop();
+            m_pythonManager->stop();
+            m_detectionMode = false;
+            m_renderingMode = false;
+            m_controlPanel->setDetectionRunning(false);
+            m_controlPanel->setRenderingMode(false);
+            m_controlPanel->setPlaying(false);
+            m_statsPanel->clear();
+        }
+
+        resetStationaryTracking();
+        closeVideo();
+
         m_imageFolder = path;
+        m_isVideoMode = false;
         m_hasFolderSelected = true;
         scanImageFolder();
+        displayCurrentFrame();
         updateStatus(QStringLiteral("已选择文件夹: %1 (%2 张图片)")
                      .arg(path).arg(m_imageFiles.size()));
+    });
+
+    connect(m_controlPanel, &ControlPanel::videoSelected, this, [this](const QString &path) {
+        // 切换视频时清空旧数据
+        if (m_detectionMode || m_pythonManager->frameCount() > 0) {
+            m_playTimer->stop();
+            m_pythonManager->stop();
+            m_detectionMode = false;
+            m_renderingMode = false;
+            m_controlPanel->setDetectionRunning(false);
+            m_controlPanel->setRenderingMode(false);
+            m_controlPanel->setPlaying(false);
+            m_statsPanel->clear();
+        }
+
+        resetStationaryTracking();
+        closeVideo();
+
+        m_isVideoMode = true;
+        m_hasFolderSelected = true;
+        m_imageFolder.clear();
+        m_imageFiles.clear();
+        scanVideoFile(path);
+        m_videoPath = path;  // 必须在 scanVideoFile 之后设置，因为 scanVideoFile 内部调用 closeVideo() 会清空 m_videoPath
+        displayCurrentFrame();
+        updateStatus(QStringLiteral("已选择视频: %1 (%2 帧)")
+                     .arg(path).arg(m_videoTotalFrames));
+    });
+
+    connect(m_controlPanel, &ControlPanel::gpuToggled, this, [this](bool on) {
+        m_pythonManager->setUseGpu(on);
     });
 
     connect(m_controlPanel, &ControlPanel::scriptLoaded, this, [this](const QString &path) {
@@ -81,6 +145,8 @@ void MainWindow::setupConnections()
         updateStatus(QStringLiteral("已加载虚拟环境: %1").arg(path));
     });
 
+    connect(m_controlPanel, &ControlPanel::runClicked, this, &MainWindow::onRun);
+    connect(m_controlPanel, &ControlPanel::toggleViewClicked, this, &MainWindow::onToggleView);
     connect(m_controlPanel, &ControlPanel::playPauseClicked, this, &MainWindow::onPlayPause);
     connect(m_controlPanel, &ControlPanel::stopClicked, this, &MainWindow::onStop);
     connect(m_controlPanel, &ControlPanel::seekRelative, this, &MainWindow::onSeekRelative);
@@ -90,6 +156,14 @@ void MainWindow::setupConnections()
     // 检测线滑块 → FrameView 实时预览
     connect(m_controlPanel, &ControlPanel::linePositionChanged, this, [this](int val) {
         m_frameView->setVirtualLine(val / 100.0);
+    });
+
+    // 目标列表点击 → 渲染图高亮
+    connect(m_statsPanel, &StatsPanel::vehicleSelected, this, [this](int trackId) {
+        m_frameView->setHighlightTrackId(trackId);
+        if (m_detectionMode && m_renderingMode) {
+            refreshCurrentFrame();
+        }
     });
 
     // PythonManager → MainWindow
@@ -112,6 +186,7 @@ void MainWindow::scanImageFolder()
     dir.setNameFilters(filters);
     dir.setSorting(QDir::Name);
     QFileInfoList list = dir.entryInfoList(QDir::Files, QDir::Name);
+
     for (const auto &fi : list) {
         m_imageFiles.append(fi.absoluteFilePath());
     }
@@ -126,24 +201,11 @@ void MainWindow::onPlayPause()
         // 暂停
         m_playTimer->stop();
         m_controlPanel->setPlaying(false);
-        // QProcess 不停止，Python 继续在后台推帧
     } else {
         // 开始播放
-        if (m_playIndex == 0 && m_pythonManager->hasScript()) {
-            // 首次播放且有检测代码 → 启动 QProcess
-            m_pythonManager->setImageFolder(m_imageFolder);
-            m_pythonManager->setThreshold(m_controlPanel->threshold());
-            m_pythonManager->setLine(m_controlPanel->linePosition());
-            m_pythonManager->start();
-            m_detectionMode = true;
-        }
-
-        // 立即显示首帧，不等定时器
-        if (!m_detectionMode) {
-            displayCurrentFrame();
-        }
-        m_controlPanel->setFrameInfo(m_playIndex + 1,
-            m_detectionMode ? m_pythonManager->frameCount() : m_imageFiles.size());
+        refreshCurrentFrame();
+        int total = m_detectionMode ? m_pythonManager->frameCount() : totalFrames();
+        m_controlPanel->setFrameInfo(m_playIndex + 1, total);
 
         int fps = m_controlPanel->fps();
         m_playTimer->start(1000 / fps);
@@ -160,11 +222,15 @@ void MainWindow::onStop()
         m_playTimer->stop();
         m_pythonManager->stop();
         m_detectionMode = false;
+        m_renderingMode = false;
+        m_controlPanel->setDetectionRunning(false);
+        m_controlPanel->setRenderingMode(false);
         m_playIndex = 0;
         m_controlPanel->setPlaying(false);
         m_controlPanel->setCanStop(true);  // 停止按钮仍可用（第二步）
         m_statsPanel->clear();
         m_frameView->clear();
+        resetStationaryTracking();
         m_stopState = STOP_CLEARED_PY;
         updateStatus(QStringLiteral("检测已停止，Python 已卸载。再次按停止清空文件夹"));
     } else {
@@ -174,17 +240,59 @@ void MainWindow::onStop()
     }
 }
 
+void MainWindow::onRun()
+{
+    if (!m_hasFolderSelected || !m_pythonManager->hasScript()) return;
+
+    // 清空上一轮的帧数据
+    m_pythonManager->clearFrames();
+    m_frameView->clear();
+    m_statsPanel->clear();
+    m_playIndex = 0;
+    resetStationaryTracking();
+
+    m_pythonManager->setThreshold(m_controlPanel->threshold());
+    m_pythonManager->setLine(m_controlPanel->linePosition());
+    m_pythonManager->setUseGpu(m_controlPanel->useGpu());
+    m_errorLog.clear();
+    if (m_isVideoMode) {
+        m_pythonManager->start(m_videoPath, true);
+    } else {
+        m_pythonManager->start(m_imageFolder, false);
+    }
+    m_detectionMode = true;
+    m_controlPanel->setDetectionRunning(true);
+    m_statsPanel->setParams(m_controlPanel->threshold(),
+                            m_controlPanel->linePosition() / 100.0);
+    updateStatus(QStringLiteral("Python 检测已启动..."));
+}
+
+void MainWindow::onToggleView()
+{
+    m_renderingMode = !m_renderingMode;
+    m_controlPanel->setRenderingMode(m_renderingMode);
+    refreshCurrentFrame();
+}
+
 void MainWindow::onSeekRelative(int delta)
 {
     if (m_detectionMode) {
-        m_pythonManager->seekRelative(delta);
-        m_playIndex = m_pythonManager->currentFrame();
+        int total = m_pythonManager->frameCount();
+        if (total > 0) {
+            int target = qBound(0, m_pythonManager->currentFrame() + delta, total - 1);
+            m_pythonManager->seekTo(target);
+            m_playIndex = m_pythonManager->currentFrame();
+            if (!m_renderingMode) {
+                displayCurrentFrame();
+            }
+        }
     } else {
-        m_playIndex = qBound(0, m_playIndex + delta, m_imageFiles.size() - 1);
+        int total = totalFrames();
+        m_playIndex = qBound(0, m_playIndex + delta, total - 1);
         displayCurrentFrame();
     }
-    m_controlPanel->setFrameInfo(m_playIndex, m_detectionMode
-                                 ? m_pythonManager->frameCount() : m_imageFiles.size());
+    m_controlPanel->setFrameInfo(m_playIndex + 1, m_detectionMode
+                                 ? m_pythonManager->frameCount() : totalFrames());
 }
 
 void MainWindow::onFpsChanged(int fps)
@@ -212,7 +320,7 @@ void MainWindow::onExportCsv()
     out.setCodec("UTF-8");
     // BOM for Excel compatibility
     out << "\xEF\xBB\xBF";
-    out << QStringLiteral("帧号,总车流量,上行,下行,小汽车,公交车,卡车,摩托车\n");
+    out << QStringLiteral("Frame,Total,Up,Down,Car,Bus,Van\n");
 
     const auto &allFrames = m_pythonManager->frames();
     if (allFrames.empty()) {
@@ -226,8 +334,7 @@ void MainWindow::onExportCsv()
                 << s.down << ","
                 << s.byClass.value(QStringLiteral("car"), 0) << ","
                 << s.byClass.value(QStringLiteral("bus"), 0) << ","
-                << s.byClass.value(QStringLiteral("truck"), 0) << ","
-                << s.byClass.value(QStringLiteral("motorcycle"), 0) << "\n";
+                << s.byClass.value(QStringLiteral("van"), 0) << "\n";
         }
     }
 
@@ -240,63 +347,106 @@ void MainWindow::onExportCsv()
 void MainWindow::onTimerTick()
 {
     if (m_detectionMode) {
-        // 检测模式：从 PythonManager 读取最新可用帧
         int total = m_pythonManager->frameCount();
-        if (total == 0) return;  // 还没收到帧
+        if (total == 0) return;
 
-        if (m_playIndex < total) {
-            m_playIndex++;
-        } else {
-            m_playIndex = total;  // 追到最新帧
-        }
-        m_controlPanel->setFrameInfo(m_playIndex, total);
-    } else {
-        // 观图模式：先加索引再显示，首帧已在 onPlayPause 中显示
         m_playIndex++;
-        if (m_playIndex >= m_imageFiles.size()) {
-            m_playIndex = m_imageFiles.size() - 1;
+        if (m_playIndex >= total) {
+            m_playIndex = total - 1;
+            m_playTimer->stop();
+            m_controlPanel->setPlaying(false);
+            m_controlPanel->setCanStop(false);
+            return;
+        }
+        refreshCurrentFrame();
+        m_controlPanel->setFrameInfo(m_playIndex + 1, total);
+    } else {
+        m_playIndex++;
+        int total = totalFrames();
+        if (m_playIndex >= total) {
+            m_playIndex = total - 1;
             m_playTimer->stop();
             m_controlPanel->setPlaying(false);
             m_controlPanel->setCanStop(false);
             return;
         }
         displayCurrentFrame();
-        m_controlPanel->setFrameInfo(m_playIndex + 1, m_imageFiles.size());
+        m_controlPanel->setFrameInfo(m_playIndex + 1, total);
     }
 }
 
 void MainWindow::onFrameReady(const FrameData &frame)
 {
-    m_frameView->showFrame(currentImagePath(), frame.vehicles);
+    // 过滤连续 10 帧未移动的静止车辆
+    QVector<VehicleBox> filtered = frame.vehicles;
+    filterStationaryVehicles(filtered);
+
+    if (m_renderingMode) {
+        m_frameView->showFrame(currentFrameImage(), filtered, frame.linePosition);
+    }
     m_statsPanel->updateStats(frame.stats);
+    m_statsPanel->setVehicles(filtered);
 }
 
 void MainWindow::onProcessLog(const QString &msg)
 {
-    updateStatus(msg);
+    m_errorLog.append(msg);
+    m_frameLabel->setText(msg);
 }
 
 void MainWindow::onProcessError(const QString &msg)
 {
-    updateStatus(msg);
+    m_errorLog.append(msg);
+    m_frameLabel->setText(msg);
 }
 
-void MainWindow::onProcessExited()
+void MainWindow::onProcessExited(int exitCode)
 {
-    if (m_detectionMode) {
-        m_detectionMode = false;
-        if (m_playTimer->isActive()) {
-            m_playTimer->stop();
-            m_controlPanel->setPlaying(false);
-        }
-        updateStatus(QStringLiteral("Python 进程退出，检测模式终止"));
+    if (!m_detectionMode) return;
+
+    if (exitCode == 0) {
+        // 正常结束：继续保持播放（已收到的帧数据仍可回放）
+        m_controlPanel->setDetectionRunning(false);
+        m_errorLog.clear();
+        return;
     }
+
+    // 异常退出
+    m_detectionMode = false;
+    m_renderingMode = false;
+    m_controlPanel->setDetectionRunning(false);
+    m_controlPanel->setRenderingMode(false);
+    if (m_playTimer->isActive()) {
+        m_playTimer->stop();
+        m_controlPanel->setPlaying(false);
+    }
+    QString text = m_errorLog.join(QStringLiteral("\n"));
+    if (text.isEmpty()) {
+        text = QStringLiteral("Python 进程异常退出 (code=%1)").arg(exitCode);
+    }
+    QMessageBox *box = new QMessageBox(this);
+    box->setWindowTitle(QStringLiteral("Python 进程异常退出"));
+    box->setText(text);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    box->show();
+    m_errorLog.clear();
 }
 
 void MainWindow::displayCurrentFrame()
 {
-    if (m_playIndex >= 0 && m_playIndex < m_imageFiles.size()) {
-        m_frameView->showImage(m_imageFiles[m_playIndex]);
+    int total = totalFrames();
+    if (m_playIndex >= 0 && m_playIndex < total) {
+        m_frameView->showImage(currentFrameImage());
+    }
+}
+
+void MainWindow::refreshCurrentFrame()
+{
+    if (m_detectionMode && m_renderingMode && m_pythonManager->frameCount() > 0) {
+        int idx = qBound(0, m_playIndex, m_pythonManager->frameCount() - 1);
+        m_pythonManager->seekTo(idx);
+    } else {
+        displayCurrentFrame();
     }
 }
 
@@ -321,14 +471,172 @@ void MainWindow::enterInitialState()
     m_playTimer->stop();
     m_pythonManager->stop();
     m_detectionMode = false;
+    m_renderingMode = false;
+    m_controlPanel->setDetectionRunning(false);
+    m_controlPanel->setRenderingMode(false);
     m_imageFolder.clear();
     m_imageFiles.clear();
+    closeVideo();
     m_playIndex = 0;
     m_hasFolderSelected = false;
+    m_isVideoMode = false;
     m_stopState = STOP_IDLE;
     m_controlPanel->setPlaying(false);
     m_controlPanel->setCanStop(false);
     m_frameView->clear();
     m_statsPanel->clear();
     m_frameLabel->setText(QStringLiteral("--"));
+    resetStationaryTracking();
+}
+
+// 静止阈值：中心点移动小于 0.1% 图像尺寸视为未移动
+static const double STATIONARY_EPSILON = 0.001;
+static const int STATIONARY_MAX_FRAMES = 10;
+
+void MainWindow::filterStationaryVehicles(QVector<VehicleBox> &vehicles)
+{
+    for (int i = vehicles.size() - 1; i >= 0; --i) {
+        const auto &v = vehicles[i];
+        QPointF center(v.bbox.center());
+
+        auto it = m_vehicleLastCenter.find(v.trackId);
+        if (it != m_vehicleLastCenter.end()) {
+            QPointF delta = center - it.value();
+            double moved = qAbs(delta.x()) + qAbs(delta.y());
+            if (moved < STATIONARY_EPSILON) {
+                // 本帧未移动，累加静止计数
+                int count = m_vehicleStationaryFrames.value(v.trackId, 0) + 1;
+                m_vehicleStationaryFrames[v.trackId] = count;
+                if (count >= STATIONARY_MAX_FRAMES) {
+                    vehicles.removeAt(i);
+                    // 不 continue — 仍然更新 m_vehicleLastCenter，
+                    // 否则下一帧会因位置过旧导致 delta 偏大，计数器被重置，产生闪烁
+                }
+            } else {
+                // 移动了，重置计数
+                m_vehicleStationaryFrames[v.trackId] = 0;
+            }
+        }
+        // 更新最后位置（包括已移除的静止车辆）
+        m_vehicleLastCenter[v.trackId] = center;
+    }
+
+    // 清理已消失的 trackId（不在当前帧列表中的）
+    // 注意：被静止过滤移除的车辆（count >= STATIONARY_MAX_FRAMES）也在此列，
+    // 但不能清理 — 否则下一帧重新检测到时计数器归零，产生闪烁
+    QSet<int> currentIds;
+    for (const auto &v : vehicles) {
+        currentIds.insert(v.trackId);
+    }
+    QList<int> staleIds;
+    for (auto it = m_vehicleLastCenter.begin(); it != m_vehicleLastCenter.end(); ++it) {
+        if (!currentIds.contains(it.key())) {
+            // 静止过滤移除的车辆保留跟踪状态，只有真正消失的才清理
+            if (m_vehicleStationaryFrames.value(it.key(), 0) < STATIONARY_MAX_FRAMES) {
+                staleIds.append(it.key());
+            }
+        }
+    }
+    for (int id : staleIds) {
+        m_vehicleLastCenter.remove(id);
+        m_vehicleStationaryFrames.remove(id);
+    }
+}
+
+void MainWindow::resetStationaryTracking()
+{
+    m_vehicleLastCenter.clear();
+    m_vehicleStationaryFrames.clear();
+}
+
+void MainWindow::scanVideoFile(const QString &path)
+{
+    closeVideo();
+    m_videoCap = new cv::VideoCapture(path.toStdString());
+    if (!m_videoCap->isOpened()) {
+        delete m_videoCap;
+        m_videoCap = nullptr;
+        m_videoTotalFrames = 0;
+        return;
+    }
+    m_videoTotalFrames = static_cast<int>(m_videoCap->get(cv::CAP_PROP_FRAME_COUNT));
+    m_playIndex = 0;
+
+    // 创建临时帧缓存目录（帧存为 JPEG，避免巨量内存占用）
+    QFileInfo fi(path);
+    m_frameCacheDir = QDir::tempPath() + QStringLiteral("/sj_frames_")
+                      + fi.baseName() + QStringLiteral("_")
+                      + QString::number(QCoreApplication::applicationPid());
+    QDir().mkpath(m_frameCacheDir);
+
+    // 顺序解码全部帧并写入临时 JPEG
+    cv::Mat mat;
+    int cached = 0;
+    for (int i = 0; i < m_videoTotalFrames; ++i) {
+        m_videoCap->read(mat);
+        if (mat.empty()) break;
+        QString fpath = m_frameCacheDir + QStringLiteral("/%1.jpg")
+                        .arg(i, 6, 10, QChar('0'));
+        cv::imwrite(fpath.toStdString(), mat);
+        ++cached;
+    }
+    m_videoTotalFrames = cached;
+    updateStatus(QStringLiteral("已缓存 %1 帧到 %2").arg(cached).arg(m_frameCacheDir));
+}
+
+void MainWindow::closeVideo()
+{
+    if (m_videoCap) {
+        m_videoCap->release();
+        delete m_videoCap;
+        m_videoCap = nullptr;
+    }
+    m_videoTotalFrames = 0;
+    m_videoPath.clear();
+    // 清理临时帧缓存目录
+    if (!m_frameCacheDir.isEmpty()) {
+        QDir(m_frameCacheDir).removeRecursively();
+        m_frameCacheDir.clear();
+    }
+}
+
+int MainWindow::totalFrames() const
+{
+    if (m_isVideoMode) {
+        return m_videoTotalFrames;
+    }
+    return m_imageFiles.size();
+}
+
+QImage MainWindow::currentFrameImage() const
+{
+    if (m_isVideoMode) {
+        // 优先从临时文件加载（选择时已全部缓存为 JPEG）
+        if (!m_frameCacheDir.isEmpty() && m_playIndex >= 0 && m_playIndex < m_videoTotalFrames) {
+            QString fpath = m_frameCacheDir + QStringLiteral("/%1.jpg")
+                            .arg(m_playIndex, 6, 10, QChar('0'));
+            QImage img(fpath);
+            if (!img.isNull()) return img;
+        }
+        // 回退：使用 OpenCV seek（仅在缓存未就绪时）
+        if (m_videoCap && m_videoCap->isOpened()) {
+            if (m_playIndex >= 0 && m_playIndex < m_videoTotalFrames) {
+                m_videoCap->set(cv::CAP_PROP_POS_FRAMES, m_playIndex);
+                cv::Mat mat;
+                m_videoCap->read(mat);
+                if (!mat.empty()) {
+                    cv::cvtColor(mat, mat, cv::COLOR_BGR2RGB);
+                    return QImage(mat.data, mat.cols, mat.rows,
+                                  static_cast<int>(mat.step),
+                                  QImage::Format_RGB888).copy();
+                }
+            }
+        }
+        return QImage();
+    }
+    // 图片文件夹模式
+    if (m_playIndex >= 0 && m_playIndex < m_imageFiles.size()) {
+        return QImage(m_imageFiles[m_playIndex]);
+    }
+    return QImage();
 }

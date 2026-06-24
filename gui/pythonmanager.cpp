@@ -27,6 +27,13 @@ void PythonManager::setVenv(const QString &venvPath)
 void PythonManager::setImageFolder(const QString &folder)
 {
     m_imageFolder = folder;
+    m_videoPath.clear();
+}
+
+void PythonManager::setVideoPath(const QString &path)
+{
+    m_videoPath = path;
+    m_imageFolder.clear();
 }
 
 void PythonManager::setThreshold(float val)
@@ -39,7 +46,12 @@ void PythonManager::setLine(int y)
     m_line = y;
 }
 
-void PythonManager::start()
+void PythonManager::setUseGpu(bool use)
+{
+    m_useGpu = use;
+}
+
+void PythonManager::start(const QString &sourcePath, bool isVideo)
 {
     if (!hasScript()) {
         emit logMessage(QStringLiteral("观图模式：直接播放图片"));
@@ -48,11 +60,22 @@ void PythonManager::start()
 
     if (isRunning()) return;
 
+    if (sourcePath.isEmpty()) {
+        emit processError(QStringLiteral("错误: 未选择来源。请先选择图片文件夹或视频文件。"));
+        return;
+    }
+
     m_process = new QProcess(this);
     m_process->setProcessChannelMode(QProcess::SeparateChannels);
 
     connect(m_process, &QProcess::readyReadStandardOutput,
             this, &PythonManager::onReadyRead);
+    connect(m_process, &QProcess::readyReadStandardError,
+            this, [this]() {
+        // 必须消费 stderr，否则管道满会阻塞进程
+        QByteArray err = m_process->readAllStandardError();
+        emit logMessage(QStringLiteral("[stderr] %1").arg(QString::fromUtf8(err).trimmed()));
+    });
     connect(m_process, &QProcess::errorOccurred,
             this, &PythonManager::onProcessError);
     connect(m_process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
@@ -72,19 +95,34 @@ void PythonManager::start()
         }
     }
 
-    // 构建命令行：python <script> --folder <folder> --threshold <val> --line <y>
+    // 构建命令行
     QStringList args;
-    args << m_pyPath
-         << QStringLiteral("--folder") << m_imageFolder
-         << QStringLiteral("--threshold") << QString::number(m_threshold, 'f', 2)
-         << QStringLiteral("--line") << QString::number(m_line);
+    args << m_pyPath;
+    if (isVideo) {
+        args << QStringLiteral("--source") << sourcePath;
+    } else {
+        args << QStringLiteral("--folder") << sourcePath;
+    }
+    args << QStringLiteral("--threshold") << QString::number(m_threshold, 'f', 2)
+         << QStringLiteral("--line") << QString::number(m_line)
+         << QStringLiteral("--device") << (m_useGpu ? QStringLiteral("cuda") : QStringLiteral("cpu"));
 
     m_process->start(pythonExe, args);
 
-    emit logMessage(QStringLiteral("启动 Python: python %1 --folder %2 --threshold %3 --line %4")
-                    .arg(m_pyPath, m_imageFolder)
+    QString flag = isVideo ? QStringLiteral("--source") : QStringLiteral("--folder");
+    emit logMessage(QStringLiteral("启动 Python: python %1 %2 %3 --threshold %4 --line %5 --device %6")
+                    .arg(m_pyPath, flag, sourcePath)
                     .arg(m_threshold, 0, 'f', 2)
-                    .arg(m_line));
+                    .arg(m_line)
+                    .arg(m_useGpu ? QStringLiteral("cuda") : QStringLiteral("cpu")));
+}
+
+void PythonManager::clearFrames()
+{
+    QMutexLocker lock(&m_dataLock);
+    m_frames.clear();
+    m_currentFrame = 0;
+    m_buffer.clear();
 }
 
 void PythonManager::stop()
@@ -104,8 +142,8 @@ void PythonManager::stop()
     m_frames.clear();
     m_currentFrame = 0;
     m_buffer.clear();
-    m_pyPath.clear();
-    m_venvPath.clear();
+    // 注意：不清理 m_pyPath / m_venvPath / m_videoPath
+    // 这些是持久配置，切换来源或停止不应丢失
 }
 
 bool PythonManager::isRunning() const
@@ -137,10 +175,18 @@ const std::vector<FrameData> &PythonManager::frames() const
 
 void PythonManager::seekTo(int index)
 {
-    QMutexLocker lock(&m_dataLock);
-    if (index >= 0 && index < static_cast<int>(m_frames.size())) {
-        m_currentFrame = index;
-        emitFrameIfReady(m_currentFrame);
+    FrameData frame;
+    bool valid = false;
+    {
+        QMutexLocker lock(&m_dataLock);
+        if (index >= 0 && index < static_cast<int>(m_frames.size())) {
+            m_currentFrame = index;
+            frame = m_frames[index];
+            valid = true;
+        }
+    }
+    if (valid) {
+        emit frameReady(frame);
     }
 }
 
@@ -225,5 +271,5 @@ void PythonManager::onProcessFinished(int exitCode, QProcess::ExitStatus status)
 {
     Q_UNUSED(status);
     emit logMessage(QStringLiteral("Python 进程退出 (code=%1)").arg(exitCode));
-    emit processExited();
+    emit processExited(exitCode);
 }

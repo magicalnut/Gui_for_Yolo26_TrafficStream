@@ -1,0 +1,7 @@
+# UA-DETRAC Vehicle Detection Dataset
+# 图片和标签路径由 train.txt/val.txt 中的绝对路径指定
+path: C:/Users/28332/Desktop/深度学习/traffic_counter/data
+train: dataset/train.txt
+val: dataset/val.txt
+nc: 3
+names: ['car', 'bus', 'van']
